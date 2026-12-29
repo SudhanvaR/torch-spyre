@@ -52,6 +52,11 @@ from torch_spyre._inductor.op_spec_validation import (
     check_staggered_stick_reduction,
 )
 from torch_spyre._inductor.pass_utils import coeff_through_floor
+from torch_spyre._inductor.views import (
+    qfp8wt_keep_group_coordinate,
+    qfp8wt_single_column_refusal,
+    qfp8wt_strip_axis,
+)
 from utils_inductor import expects_raise, mock_backend_compiler, total_core_split
 from torch_spyre._inductor.spyre_kernel import simplify_op_spec
 
@@ -744,7 +749,7 @@ class TestQfp8wtLoopAdvance(InductorTestCase):
 
     @expects_raise
     def test_unmodelled_layout_is_rejected(self):
-        """A dim outside [N/128, K, 128], or a dim between K and the stick."""
+        """Batched N > 128, a dim between K and the stick, or no strip axis."""
         k, n = self.k, self.n
         cases = [
             (
@@ -757,11 +762,281 @@ class TestQfp8wtLoopAdvance(InductorTestCase):
                 [sympy.floor(n / 128), k, sympy.S.Zero, sympy.Mod(n, 128)],
                 "K dim is not the device dim",
             ),
+            (
+                [4, 512, 128],
+                [sympy.S.Zero, k, sympy.Mod(n, 128)],
+                "strips are on no single device dim",
+            ),
         ]
         for device_size, coordinates, match in cases:
             with self.subTest(device_size=device_size):
                 spec = self._spec(device_size, 16384 * self.step, None, coordinates)
                 self._assert_rejected(spec, match)
+
+
+class TestQfp8wtExpertLoop(InductorTestCase):
+    """Loop step of a batched [E, K, N] QFP8WT pool, after alignment (#7149)."""
+
+    m, n, k, step = sympy.symbols("c0 c1 c2 tile_step")
+
+    def _spec(
+        self,
+        experts,
+        k_size,
+        n_size,
+        advance,
+        trips,
+        k_tile=None,
+        matrices=1,
+        n_tile=None,
+    ):
+        """batchmatmulfp8 reading ``matrices`` of the pool's experts per trip."""
+        m, n, k = self.m, self.n, self.k
+        k_tile = k_tile or k_size
+        n_tile = n_tile or n_size
+        batch = sympy.Symbol("b") if matrices > 1 else sympy.S.Zero
+        groups = -(-n_size // 128)
+        strips = n_tile // 64
+
+        def outer(var, size, eps):
+            """The stick-count coordinate, which is 0 for a single stick."""
+            return sympy.floor(var / eps) if size > eps else sympy.S.Zero
+
+        def arg(index, dtype, size, coordinates, ea, step=None):
+            return TensorArg(
+                is_input=index < 2,
+                arg_index=index,
+                device_dtype=dtype,
+                device_size=size,
+                device_coordinates=coordinates,
+                allocation={"hbm": 0},
+                element_arrangement=ea,
+                device_tile_advance_expr=step,
+            )
+
+        spec = OpSpec(
+            op="batchmatmulfp8",
+            is_reduction=True,
+            iteration_space={
+                **({batch: (sympy.Integer(matrices), 1)} if matrices > 1 else {}),
+                m: (sympy.Integer(32), 1),
+                n: (sympy.Integer(n_tile), 1),
+                k: (sympy.Integer(k_tile), 1),
+            },
+            core_id_to_work_slice={},
+            args=[
+                arg(
+                    0,
+                    DataFormats.SEN143_FP8,
+                    [matrices, k_tile // 128, 32, 128],
+                    [batch, outer(k, k_tile, 128), m, sympy.Mod(k, 128)],
+                    ElementArrangement.QFP8CH,
+                ),
+                arg(
+                    1,
+                    DataFormats.SEN143_FP8,
+                    [experts, groups, k_size, 128],
+                    [batch, outer(n, n_size, 128), k, sympy.Mod(n, 128)],
+                    ElementArrangement.QFP8WT,
+                    advance * self.step,
+                ),
+                arg(
+                    2,
+                    DataFormats.SEN169_FP16,
+                    [matrices, 32, strips, 64],
+                    [batch, m, outer(n, n_tile, 64), sympy.Mod(n, 64)],
+                    ElementArrangement.STANDARD,
+                ),
+            ],
+            op_info={},
+            tiled_symbols=[[self.step]],
+            tiled_symbol_trip_counts={self.step: trips},
+        )
+        simplify_op_spec(spec)
+        return spec
+
+    def _weight(self, spec):
+        """(dim order, back gaps, sticks per trip) of the pool in the SDSC."""
+        sdscs, _, affine_strides, _ = compile_op_spec(0, spec, [])
+        dsc = next(iter(next(iter(sdscs.values()))["dscs_"][0].values()))
+        pool = dsc["scheduleTree_"][1]
+        ((stride,),) = [list(level.values()) for level in affine_strides[1]]
+        gaps = {
+            dim: int(gap["-1"]) for dim, gap in (pool.get("backGapCore_") or {}).items()
+        }
+        return pool["layoutDimOrder_"], gaps, int(stride) // 128
+
+    def test_expert_step(self):
+        """One expert is K/2 sticks for N <= 128, else K * ceil(N / 128)."""
+        interleaved, contiguous = ["in", "x", "out"], ["in", "out", "x"]
+        for experts, k_size, n_size, order, sticks in (
+            (4, 256, 64, interleaved, 128),
+            (4, 256, 128, interleaved, 128),
+            (128, 256, 128, interleaved, 128),
+            (4, 256, 192, contiguous, 512),
+            (128, 2816, 256, contiguous, 5632),
+            (128, 256, 2816, contiguous, 5632),
+        ):
+            with self.subTest(experts=experts, k=k_size, n=n_size):
+                advance = -(-n_size // 128) * k_size * 128
+                spec = self._spec(experts, k_size, n_size, advance, experts)
+                self.assertEqual(
+                    self._weight(spec), (order, {"x": experts - 1}, sticks)
+                )
+
+    def test_two_experts_per_trip(self):
+        spec = self._spec(4, 256, 128, 2 * 256 * 128, 2, matrices=2)
+        self.assertEqual(self._weight(spec), (["in", "x", "out"], {"x": 2}, 256))
+
+    def test_column_step_of_a_batched_weight(self):
+        """256 of 1024 columns per trip: 2 * K sticks, and a gap of 768 columns."""
+        spec = self._spec(4, 256, 1024, 2 * 256 * 128, 4, matrices=4, n_tile=256)
+        self.assertEqual(self._weight(spec), (["in", "out", "x"], {"out": 768}, 512))
+
+    @expects_raise
+    def test_matrices_with_an_odd_strip_count_are_rejected(self):
+        """Two matrices of 3 or 5 strips per trip are refused."""
+        for n_size, advance in ((192, 2 * 65536), (320, 2 * 98304)):
+            with self.subTest(n=n_size):
+                spec = self._spec(4, 256, n_size, advance, 2, matrices=2)
+                with pytest.raises(Unsupported, match=f"several matrices of {n_size}"):
+                    compile_op_spec(0, spec, [])
+
+    @expects_raise
+    def test_unknown_extents_are_rejected(self):
+        """A symbolic extent raises Unsupported, not a TypeError."""
+        s = sympy.Symbol("s0", integer=True, positive=True)
+        for n_size, symbolic, match in (
+            (192, "b", "several matrices of 192"),
+            (256, "c1", "several matrices of s0"),
+        ):
+            with self.subTest(symbolic=symbolic):
+                spec = self._spec(4, 256, n_size, 2 * 65536, 2, matrices=2)
+                (var,) = [v for v in spec.iteration_space if v.name == symbolic]
+                spec.iteration_space[var] = (s, 1)
+                with pytest.raises(Unsupported, match=match):
+                    superdsc._qfp8wt_tile_advance(spec.args[1], spec)
+        # A symbol missing from the iteration space.
+        spec = self._spec(4, 256, 192, 2 * 65536, 2, matrices=2)
+        (var,) = [v for v in spec.iteration_space if v.name == "b"]
+        del spec.iteration_space[var]
+        with pytest.raises(Unsupported, match="several matrices of 192"):
+            superdsc._qfp8wt_tile_advance(spec.args[1], spec)
+        # A symbolic batch extent is fine when the strips fill the groups.
+        spec = self._spec(4, 256, 256, 2 * 65536, 2, matrices=2)
+        (var,) = [v for v in spec.iteration_space if v.name == "b"]
+        spec.iteration_space[var] = (s, 1)
+        self.assertEqual(
+            superdsc._qfp8wt_tile_advance(spec.args[1], spec), 2 * 65536 * self.step
+        )
+
+    @expects_raise
+    def test_stick_over_two_dims_is_rejected(self):
+        spec = self._spec(4, 256, 256, 65536, 4)
+        pool = spec.args[1]
+        pool.device_coordinates[-1] = sympy.Mod(self.n + sympy.Symbol("c9"), 128)
+        with pytest.raises(Unsupported, match="over more than one dim"):
+            superdsc._qfp8wt_tile_advance(pool, spec)
+
+    @expects_raise
+    def test_expert_loop_past_the_pool_is_rejected(self):
+        for n_size, advance in ((128, 32768), (256, 65536)):
+            with self.subTest(n=n_size):
+                spec = self._spec(4, 256, n_size, advance, 5)
+                with pytest.raises(Unsupported, match="matrix 4 runs past the 4"):
+                    compile_op_spec(0, spec, [])
+
+    @expects_raise
+    def test_batched_k_step_is_rejected(self):
+        spec = self._spec(4, 256, 256, 128 * 128, 2, k_tile=128, matrices=4)
+        with pytest.raises(Unsupported, match="128 rows over a batched QFP8WT weight"):
+            compile_op_spec(0, spec, [])
+
+    def test_strip_axis(self):
+        """The strip axis moves inside the experts above N = 128."""
+        for n_size, axis in ((64, 0), (128, 0), (192, 1), (256, 1)):
+            with self.subTest(n=n_size):
+                pool = self._spec(4, 256, n_size, 32768, 4).args[1]
+                self.assertEqual(qfp8wt_strip_axis(pool.device_coordinates), axis)
+        self.assertIsNone(qfp8wt_strip_axis([self.k, sympy.S.Zero]))
+
+    def test_keep_group_coordinate(self):
+        """Only a zero group coordinate of a wide weight becomes floor(n / 128)."""
+        n, k, zero, one = self.n, self.k, sympy.S.Zero, sympy.S.One
+        e = sympy.Symbol("e")
+        group, stick = sympy.floor(n / 128), sympy.Mod(n, 128)
+        wide, pool = [128, 512, 1], [65536, 128, 256, 1]
+        cases = [
+            # (device_size, stride_map, coordinates, expected group coordinate)
+            ([4, 256, 128], wide, [zero, k, stick], group),
+            ([4, 256, 128], wide, [group, k, stick], group),
+            # a column slice keeps its offset
+            ([4, 256, 128], wide, [one, k, stick], one),
+            # a p.t() weight
+            ([4, 1024, 128], [131072, 1, 1024], [zero, k, stick], group),
+            # one matrix of a pool, and several
+            ([4, 2, 256, 128], pool, [zero, zero, k, stick], group),
+            ([4, 2, 256, 128], pool, [e, zero, k, stick], group),
+            # N <= 128: there is only one group
+            ([4, 1, 256, 128], [32768, 128, 128, 1], [zero, zero, k, stick], zero),
+            # 128-element matrices, with the stride of a group
+            ([4, 1, 2, 128], [128, 64, 64, 1], [zero, zero, k, stick], zero),
+            # a single column
+            ([4, 256, 128], wide, [zero, k, zero], zero),
+        ]
+        for device_size, stride_map, coordinates, expected in cases:
+            with self.subTest(device_size=device_size, coordinates=coordinates):
+                kept = qfp8wt_keep_group_coordinate(
+                    device_size, stride_map, coordinates
+                )
+                self.assertEqual(kept[-3], expected)
+                self.assertEqual(
+                    kept[:-3] + kept[-2:], coordinates[:-3] + coordinates[-2:]
+                )
+
+    @expects_raise
+    def test_single_column(self):
+        """One column of a wide weight steps over its column groups."""
+
+        def advance(n_size, matrix, trips, **tile):
+            spec = self._spec(4, 256, n_size, matrix, trips, **tile)
+            pool = spec.args[1]
+            strips = qfp8wt_strip_axis(pool.device_coordinates)
+            pool.device_coordinates[strips] = sympy.S.Zero
+            pool.device_coordinates[-1] = sympy.S.Zero
+            return superdsc._qfp8wt_tile_advance(pool, spec)
+
+        self.assertEqual(advance(256, 65536, 4), 65536 * self.step)
+        self.assertEqual(advance(192, 65536, 4), 65536 * self.step)
+        with pytest.raises(Unsupported, match="several matrices of 1 column"):
+            advance(256, 2 * 65536, 2, matrices=2)
+
+    def test_single_column_refusal(self):
+        """Only the matrices of a batched N <= 128 weight are ambiguous."""
+        k, zero, stick = self.k, sympy.S.Zero, sympy.Mod(self.n, 128)
+        cases = [
+            ([4, 1, 256, 128], zero, True),
+            ([4, 2, 1, 256, 128], zero, True),
+            ([4, 1, 256, 128], stick, False),
+            ([4, 2, 256, 128], zero, False),
+            ([8, 256, 128], zero, False),
+            ([1, 256, 128], zero, False),
+            ([1, 1, 256, 128], zero, False),
+        ]
+        for device_size, last, refused in cases:
+            with self.subTest(device_size=device_size, last=last):
+                coordinates = [zero] * (len(device_size) - 2) + [k, last]
+                refusal = qfp8wt_single_column_refusal(device_size, coordinates)
+                self.assertEqual(refusal is not None, refused)
+
+    @expects_raise
+    def test_step_over_the_whole_pool_names_its_matrices(self):
+        """The error names the matrices, not the size-1 strip axis."""
+        for n_size, matrix in ((128, 32768), (256, 65536)):
+            with self.subTest(n=n_size):
+                spec = self._spec(4, 256, n_size, 4 * matrix, 2)
+                with pytest.raises(Unsupported, match="4 matrices over a .* of 4"):
+                    compile_op_spec(0, spec, [])
 
 
 def _equal_but_distinct(symbol):

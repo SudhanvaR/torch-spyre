@@ -1943,6 +1943,67 @@ def align_tensors(
     )
 
 
+def qfp8wt_strip_axis(device_coordinates: Sequence[sympy.Expr]) -> int | None:
+    """The device axis of a QFP8WT tensor's 64-column strips, or ``None``.
+
+    N <= 128: the strips are outermost and the matrices interleave inside each.
+    N > 128: each matrix is contiguous. Needs the coordinates after
+    ``align_tensors``, which sets this order.
+    """
+    stick_vars = device_coordinates[-1].free_symbols
+    axes = [
+        axis
+        for axis, coordinate in enumerate(device_coordinates[:-1])
+        if stick_vars & coordinate.free_symbols
+    ]
+    return axes[0] if len(axes) == 1 else None
+
+
+def qfp8wt_keep_group_coordinate(
+    device_size: Sequence[Any],
+    stride_map: Sequence[Any],
+    device_coordinates: Sequence[sympy.Expr],
+) -> list[sympy.Expr]:
+    """Put ``floor(n / 128)`` back on the column-group axis of a wide QFP8WT weight.
+
+    A read of at most 128 columns simplifies it to 0, and alignment would then
+    order the weight as if N <= 128. Its value over the read is still 0.
+    """
+    coordinates = list(device_coordinates)
+    stick_vars = coordinates[-1].free_symbols
+    # The stride alone could also match the batch axis of 128-element matrices.
+    if (
+        len(coordinates) >= 3
+        and len(stick_vars) == 1
+        and device_size[-3] > 1
+        and stride_map[-3] == device_size[-1] * stride_map[-1]
+        and coordinates[-3] == 0
+    ):
+        (n,) = stick_vars
+        coordinates[-3] = sympy.floor(n / device_size[-1])
+    return coordinates
+
+
+def qfp8wt_single_column_refusal(
+    device_size: Sequence[Any], device_coordinates: Sequence[sympy.Expr]
+) -> str | None:
+    """Why a loop cannot read one column of a QFP8WT weight, or ``None``.
+
+    Call it before alignment, which makes the matrices of a batched N <= 128
+    weight look like the column groups of a wider one.
+    """
+    if (
+        device_coordinates[-1].free_symbols
+        or device_size[-3] > 1
+        or math.prod(device_size[:-3]) <= 1
+    ):
+        return None
+    return (
+        "a loop over a batched QFP8WT weight of at most 128 columns that reads one "
+        "column per trip; read at least two columns"
+    )
+
+
 def tiling_expr_to_device_expr(
     device_size: Sequence[sympy.Expr],
     stride_map: Sequence[sympy.Expr],

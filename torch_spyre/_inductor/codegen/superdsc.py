@@ -24,6 +24,7 @@ from torch._inductor.virtualized import V
 from torch_spyre._C import DataFormats, ElementArrangement
 from torch_spyre._inductor import config as _spyre_config
 from torch_spyre._inductor.constants import (
+    BATCH_MATMUL_FP8_OP,
     is_fp32_held_index,
     BATCH_MATMUL_OP,
     CONV2D_DIM_LABELS,
@@ -76,6 +77,7 @@ from torch_spyre._inductor.op_spec import (
     is_lx_relayout_identity,
 )
 from torch_spyre._inductor.pass_utils import coeff_through_floor
+from torch_spyre._inductor.views import qfp8wt_strip_axis
 
 from .compute_ops import SymbolKind, generate_sdsc, num_bytes
 
@@ -1554,15 +1556,8 @@ def _qfp8wt_k_sticks(rows: int, what: str) -> int:
     return rows // _QFP8WT_ROWS_PER_STICK
 
 
-def _check_qfp8wt_loop_layout(arg: TensorArg) -> None:
-    """Refuse a loop step whose QFP8WT address is not modelled.
-
-    Refused: K not directly outside the stick, and any dim of extent > 1
-    outside [N/128, K, 128] (a batched weight's matrices interleave inside each
-    64-column strip, which device_size does not record, #5761). Not refused: a
-    batch dim in the N/128 slot, which looks like a column group here.
-    stride_map is not used: a p.t() weight's host strides would look batched.
-    """
+def _qfp8wt_loop_strip_axis(arg: TensorArg, op_spec: OpSpec) -> int:
+    """The strip axis of a looped QFP8WT arg; raises if its layout is unknown."""
     sizes = [int(s) for s in arg.device_size]
     k_coord = arg.device_coordinates[-2] if len(sizes) >= 3 else None
     if (
@@ -1575,11 +1570,56 @@ def _check_qfp8wt_loop_layout(arg: TensorArg) -> None:
             "a loop step over a QFP8WT weight whose K dim is not the device dim "
             f"directly outside the stick (device_size {sizes})"
         )
-    if any(size > 1 for size in sizes[:-3]):
+    if (
+        op_spec.op == BATCH_MATMUL_FP8_OP
+        and not arg.device_coordinates[-1].free_symbols
+    ):
+        # One column has no stick variable, so take the column-group axis.
+        # qfp8wt_single_column_refusal already refused the ambiguous layouts.
+        return len(sizes) - 3
+    strip_axis = qfp8wt_strip_axis(arg.device_coordinates)
+    if strip_axis is None or strip_axis >= len(sizes) - 2:
         raise Unsupported(
-            "a loop step over a batched QFP8WT weight; its matrices interleave "
-            f"inside each 64-column strip (device_size {sizes}, see #5761)"
+            "a loop step over a QFP8WT weight whose 64-column strips are on no "
+            f"single device dim (device_size {sizes})"
         )
+    return strip_axis
+
+
+def _check_qfp8wt_matrix_gap(
+    arg: TensorArg, op_spec: OpSpec, strip_axis: int, batch_axes: list[int]
+) -> None:
+    """Refuse trips over several N > 128 matrices with an odd number of strips.
+
+    Each matrix is padded to whole 128-column groups, but the SDSC has no gap for
+    the unread strip, so every matrix after the first would be read too early.
+    An unknown extent counts as unsafe.
+    """
+    stick_vars = arg.device_coordinates[-1].free_symbols
+    if len(stick_vars) > 1:
+        raise Unsupported(
+            "a loop step over a QFP8WT weight whose stick coordinate "
+            f"{arg.device_coordinates[-1]} is over more than one dim"
+        )
+    if int(arg.device_size[strip_axis]) <= 1:
+        return
+
+    def extent(var: Symbol) -> Any:
+        return op_spec.iteration_space.get(var, (None, 1))[0]
+
+    if all(
+        extent(var) == 1
+        for axis in batch_axes
+        for var in arg.device_coordinates[axis].free_symbols
+    ):
+        return
+    columns = extent(next(iter(stick_vars))) if stick_vars else 1
+    if isinstance(columns, (int, Integer)) and -(-int(columns) // 64) % 2 == 0:
+        return
+    raise Unsupported(
+        f"a loop over a QFP8WT weight that reads several matrices of {columns} "
+        "column(s) per trip; read one matrix per trip, or use a multiple of 128 columns"
+    )
 
 
 def _qfp8wt_origin(coord: Expr) -> int:
@@ -1590,14 +1630,27 @@ def _qfp8wt_origin(coord: Expr) -> int:
     return int(origin) if origin.is_Integer else 0
 
 
-def _qfp8wt_tile_advance(arg: TensorArg, op_spec: OpSpec) -> Expr | None:
-    """arg's per-trip advance with the K part halved (#6741).
+def _qfp8wt_axis_steps(coeff: int, sizes: list[int]) -> dict[int, int]:
+    """Split a per-trip step in device elements into {device axis: steps}.
 
-    The layout counts one stick per K row but a stick holds two, so a K step is
-    halved; 128-column group steps are already right. Loops that run once are
-    left as they are. Refused: a step inside a 128-column group, past the last
-    group, or of groups and rows at once, and a loop nest whose last trip starts,
-    from the slice start, past the last group or past one strip's K rows.
+    A step past the whole weight stays on the outermost axis of extent > 1.
+    """
+    steps: dict[int, int] = {}
+    outer = next((axis for axis, size in enumerate(sizes) if size > 1), 0)
+    for axis in range(len(sizes) - 1, outer, -1):
+        coeff, along = divmod(coeff, sizes[axis])
+        if along:
+            steps[axis] = along
+    if coeff:
+        steps[outer] = coeff
+    return steps
+
+
+def _qfp8wt_tile_advance(arg: TensorArg, op_spec: OpSpec) -> Expr | None:
+    """arg's per-trip advance in physical [2, 64] sticks (#6741, #7149).
+
+    A stick is 2 rows x 64 columns, but device_size counts one stick per row and
+    one per 128 columns. Raises for a step whose address is not known to be right.
     """
     expr = arg.device_tile_advance_expr
     if expr is None:
@@ -1611,53 +1664,71 @@ def _qfp8wt_tile_advance(arg: TensorArg, op_spec: OpSpec) -> Expr | None:
     ]
     if not moving:
         return expr
-    _check_qfp8wt_loop_layout(arg)
+    strip_axis = _qfp8wt_loop_strip_axis(arg, op_spec)
     sizes = [int(s) for s in arg.device_size]
-    stick, k_extent = sizes[-1], sizes[-2]
-    groups = math.prod(sizes[:-2])
-    # The last trip's start, from the slice start (the coordinates' origin).
-    last_group, last_row = (_qfp8wt_origin(c) for c in arg.device_coordinates[-3:-1])
+    k_axis = len(sizes) - 2
+    batch_axes = [
+        axis for axis in range(k_axis) if axis != strip_axis and sizes[axis] > 1
+    ]
+    _check_qfp8wt_matrix_gap(arg, op_spec, strip_axis, batch_axes)
+
+    def steps_of(axis: int, count: int) -> str:
+        if axis == k_axis:
+            return f"{count} rows"
+        return f"{count} " + ("128-column groups" if axis == strip_axis else "matrices")
+
+    # Where the last trip starts on each axis, including the slice start.
+    last = [_qfp8wt_origin(c) for c in arg.device_coordinates]
     result = expr.subs({sym: 0 for sym in symbols})
     for sym in symbols:
         coeff = int(coeff_through_floor(expr, sym))
         if sym not in moving:
             result += coeff * sym
             continue
-        column_step = coeff % stick
-        k_rows = coeff // stick % k_extent
-        group_step = coeff // (stick * k_extent)
-        if column_step:
+        steps = _qfp8wt_axis_steps(coeff, sizes)
+        columns = steps.pop(len(sizes) - 1, 0)
+        if columns:
             raise Unsupported(
-                f"a loop step of {column_step} columns inside a 128-column group "
+                f"a loop step of {columns} columns inside a 128-column group "
                 "of a QFP8WT weight; step whole 128-column groups"
             )
-        if group_step >= groups:
+        if len(steps) != 1:
+            at_once = " and ".join(steps_of(a, n) for a, n in sorted(steps.items()))
             raise Unsupported(
-                f"a loop step of {group_step} 128-column groups over a QFP8WT "
-                f"weight of {groups} groups"
+                f"a loop step of {at_once} at once over a QFP8WT weight; step one "
+                "of them per loop"
             )
-        if group_step and k_rows:
+        ((axis, count),) = steps.items()
+        if count >= sizes[axis]:
             raise Unsupported(
-                f"a loop step of {group_step} 128-column groups and {k_rows} rows "
-                "at once over a QFP8WT weight; step one of them per loop"
+                f"a loop step of {steps_of(axis, count)} over a QFP8WT weight of "
+                f"{sizes[axis]}"
             )
-        k_sticks = _qfp8wt_k_sticks(k_rows, "a loop step")
+        # Not checked on the card, so refused.
+        if axis == k_axis and batch_axes and sizes[strip_axis] > 1:
+            raise Unsupported(
+                f"a loop step of {count} rows over a batched QFP8WT weight of more "
+                f"than 128 columns (device_size {sizes}); step the batch dim or "
+                "whole 128-column groups instead"
+            )
+        # Rows are counted double and columns half. A step inside the strips only
+        # crosses rows, so halve it; for any other step the two cancel.
+        if axis > strip_axis:
+            _qfp8wt_k_sticks(coeff // sizes[-1], "a loop step")
+            coeff //= 2
         trips = op_spec.tiled_symbol_trip_counts.get(sym)
         # A symbolic trip count is at least 1, so it adds nothing to the bound.
         if isinstance(trips, (int, Integer)):
-            last_group += group_step * max(int(trips) - 1, 0)
-            last_row += k_rows * max(int(trips) - 1, 0)
-        result += (group_step * k_extent + k_sticks) * stick * sym
-    if last_group >= groups:
-        raise Unsupported(
-            f"a loop whose last trip starts at 128-column group {last_group} runs "
-            f"past the {groups} groups of a QFP8WT weight"
-        )
-    if last_row >= k_extent:
-        raise Unsupported(
-            f"a loop whose last trip starts at row {last_row} runs past the "
-            f"{k_extent} rows of a QFP8WT weight"
-        )
+            last[axis] += count * max(int(trips) - 1, 0)
+        result += coeff * sym
+    for axis in range(k_axis + 1):
+        if last[axis] >= sizes[axis]:
+            kind = {strip_axis: "128-column group", k_axis: "row"}.get(axis, "matrix")
+            plural = {"matrix": "matrices", "128-column group": "groups"}
+            raise Unsupported(
+                f"a loop whose last trip starts at {kind} {last[axis]} runs past "
+                f"the {sizes[axis]} {plural.get(kind, 'rows')} of a QFP8WT weight"
+            )
     return result
 
 

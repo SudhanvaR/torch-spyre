@@ -37,8 +37,9 @@ from utils_inductor import (
 )
 
 from torch_spyre._inductor.constants import FP8_E4M3FN_MAX
+from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.logging_utils import get_inductor_logger
-from torch_spyre._inductor.wsr import for_each_tile
+from torch_spyre._inductor.wsr import Gather, for_each_tile
 
 sys.path.insert(0, os.path.dirname(__file__))
 from scaled_bmm_common import (  # noqa: E402
@@ -565,17 +566,19 @@ class TestScaledBmmNonContiguous:
         assert torch.equal(out, ctrl), "view result differs from contiguous"
 
 
-def _run_fullgraph(fn, args):
+def _run_fullgraph(fn, args, to_host=True):
     """Compile with fullgraph=True, which for_each_tile needs, and run on Spyre.
 
     The full Dynamo reset stops a later compile reusing a wrong-shape artifact.
+    ``to_host=False`` leaves the result on the device.
     """
     torch._dynamo.reset()
     torch._inductor.codecache.FxGraphCache.clear()
     dev = torch.device(DEVICE)
     dev_args = [a.to(dev) if isinstance(a, torch.Tensor) else a for a in args]
     compiled = torch.compile(fn, backend="inductor", fullgraph=True, dynamic=False)
-    return compiled(*dev_args).cpu()
+    out = compiled(*dev_args)
+    return out.cpu() if to_host else out
 
 
 # (fvt id, test key, B, M, D, page N)
@@ -717,6 +720,404 @@ class TestScaledBmmForEachTile:
                 out = _run_fullgraph(tiled, args)
             ref, absum = _fet_ref(args[0], tiles_t, pv, moe)
             _assert_within_bound(out, ref, absum)
+
+
+# (test id, E, K, N): N on both sides of 128, where the device order changes.
+_POOL_LOOPS = [
+    ("gemma4_gate_128x2816x256", 128, 2816, 256),
+    ("gemma4_down_128x256x2816", 128, 256, 2816),
+    ("4x256x64", 4, 256, 64),
+    ("4x256x128", 4, 256, 128),
+    ("128x256x128", 128, 256, 128),
+    ("4x256x192", 4, 256, 192),
+]
+_POOL_M = 64
+
+
+def _device_pool(w):
+    """w quantized to a QFP8WT pool on the device."""
+    return _run_fullgraph(
+        lambda w, s: torch.ops.spyre.quantize_weight_fp8_with_scale(w, s),
+        (w.contiguous().to(torch.float16), torch.tensor(1.0, dtype=torch.float16)),
+        to_host=False,
+    )
+
+
+def _pool_operands(experts, k, n, m=_POOL_M):
+    """x [M, K] and w [E, K, N] on the host, and w as a device pool."""
+    x = _fp8_exact((m, k), ("pool_x", m, k))
+    w = _fp8_exact((experts, k, n), ("pool_w", experts, k, n))
+    return x, w, _device_pool(w)
+
+
+def _pool_step(x8, w_t):
+    return torch.ops.spyre.scaled_bmm(x8.unsqueeze(0), w_t, out_dtype=torch.float16)
+
+
+def _pool_map(pool_dim):
+    """One expert per trip, with the results stacked."""
+
+    def fn(x, pool):
+        def body(_carry, tiles):
+            return None, _pool_step(*tiles)
+
+        return for_each_tile(
+            body,
+            (torch.ops.spyre.qfp8ch(x), pool),
+            dims=(None, pool_dim),
+            tile_size=1,
+            out_dim=0,
+        )[1]
+
+    return fn
+
+
+class TestScaledBmmPoolLoop:
+    """for_each_tile over a stored [E, K, N] QFP8WT pool (#7149)."""
+
+    @pytest.mark.parametrize(
+        "experts,k,n", [pytest.param(*c[1:], id=c[0]) for c in _POOL_LOOPS]
+    )
+    @pytest.mark.parametrize("mode", ["map", "accumulate"])
+    def test_expert_loop(self, mode, experts, k, n):
+        """Trip e reads expert e, with stacked and with accumulated results."""
+        with _cores(CORES_SEMANTIC[0]):
+            x, w, pool = _pool_operands(experts, k, n)
+            if mode == "map":
+                out = _run_fullgraph(_pool_map(0), (x.to(torch.float16), pool))
+                _assert_within_bound(out, x @ w, x.abs() @ w.abs())
+                return
+
+            route = _sign((_POOL_M, experts, 1), ("pool_route", experts)) / 8
+
+            def fn(x, pool, route, acc):
+                route = route.permute(1, 0, 2).contiguous().clone()
+
+                def body(acc, tiles):
+                    x8, w_t, r_t = tiles
+                    return acc + (_pool_step(x8, w_t) * r_t).squeeze(0), None
+
+                return for_each_tile(
+                    body,
+                    (torch.ops.spyre.qfp8ch(x), pool, route),
+                    dims=(None, 0, 0),
+                    tile_size=1,
+                    init=acc,
+                )[0]
+
+            acc = torch.zeros(_POOL_M, n, dtype=torch.float16)
+            out = _run_fullgraph(
+                fn, (x.to(torch.float16), pool, route.to(torch.float16), acc)
+            )
+            by_expert = route.permute(1, 0, 2)
+            ref = ((x @ w) * by_expert).sum(0)
+            absum = ((x.abs() @ w.abs()) * by_expert.abs()).sum(0)
+            _assert_within_bound(out, ref, absum)
+
+    def test_moe_body_loop(self):
+        """A loop over three pools matches the same body run expert by expert."""
+        experts, m, hidden, mid = 8, 128, 2816, 256
+        fp16, gelu = torch.float16, torch.nn.functional.gelu
+        x = _fp8_exact((m, hidden), "moe_x")
+
+        def weight(shape, name):
+            """Small weights, exact in FP8 and without subnormals."""
+            w = _fp8_exact(shape, ("moe", name)) / 16
+            return torch.where(w.abs() < FP8_MIN_NORMAL, torch.zeros_like(w), w)
+
+        gate, up, down = (
+            weight(shape, name)
+            for name, shape in (
+                ("gate", (experts, hidden, mid)),
+                ("up", (experts, hidden, mid)),
+                ("down", (experts, mid, hidden)),
+            )
+        )
+        route = cached_randn((experts, m, 1), differentiation="moe_route")
+        route = route.abs().clamp(max=1).to(fp16)
+
+        def step(acc, x8, gate_t, up_t, down_t, route_t):
+            h = gelu(_pool_step(x8, gate_t), approximate="tanh")
+            h = torch.ops.spyre.qfp8ch(h * _pool_step(x8, up_t))
+            y = torch.ops.spyre.scaled_bmm(h, down_t, out_dtype=fp16)
+            return acc + (y * route_t).squeeze(0)
+
+        def loop(acc, x, *pools_and_route):
+            return for_each_tile(
+                lambda acc, tiles: (step(acc, *tiles), None),
+                (torch.ops.spyre.qfp8ch(x), *pools_and_route),
+                dims=(None, 0, 0, 0, 0),
+                tile_size=1,
+                init=acc,
+            )[0]
+
+        def one_expert(acc, x, *tiles):
+            return step(acc, torch.ops.spyre.qfp8ch(x), *tiles)
+
+        zeros = torch.zeros(m, hidden, dtype=fp16)
+        with _cores(CORES_SEMANTIC[0]):
+            pools = [_device_pool(w) for w in (gate, up, down)]
+            out = _run_fullgraph(loop, (zeros, x.to(fp16), *pools, route))
+            tiles = [
+                [_device_pool(w[e : e + 1]) for w in (gate, up, down)]
+                for e in range(experts)
+            ]
+            torch._dynamo.reset()
+            compiled = torch.compile(one_expert, fullgraph=True, dynamic=False)
+            acc, x_dev = zeros.to(DEVICE), x.to(fp16).to(DEVICE)
+            for e in range(experts):
+                acc = compiled(acc, x_dev, *tiles[e], route[e : e + 1].to(DEVICE))
+        assert torch.equal(out, acc.cpu())
+
+        # Loose because h is rounded to FP8; a wrong expert is off by over 100%.
+        h = (gelu(x @ gate, approximate="tanh") * (x @ up)).to(FP8).float()
+        ref = ((h @ down) * route.float()).sum(0)
+        assert (out.float() - ref).norm() < 0.05 * ref.norm()
+
+    @staticmethod
+    def _loop(x_dim, pool_dim, tile_size, out_dim, start=0, columns=None):
+        """Loop over x and pool[start:], reading ``columns`` columns per trip."""
+
+        def fn(x, pool):
+            def body(_carry, tiles):
+                x_t, w_t = tiles
+                if columns is not None:
+                    w_t = w_t[..., :columns]
+                return None, torch.ops.spyre.scaled_bmm(
+                    x_t, w_t, out_dtype=torch.float16
+                )
+
+            return for_each_tile(
+                body,
+                (torch.ops.spyre.qfp8ch(x), pool[start:] if start else pool),
+                dims=(x_dim, pool_dim),
+                tile_size=tile_size,
+                out_dim=out_dim,
+            )[1]
+
+        return fn
+
+    @pytest.mark.parametrize(
+        "n,dims,columns",
+        [
+            pytest.param(256, (None, 0, 1, 0), 1, id="expert_loop-1"),
+            pytest.param(256, (None, 0, 1, 0), 64, id="expert_loop-64"),
+            pytest.param(256, (None, 0, 1, 0), 128, id="expert_loop-128"),
+            pytest.param(256, (None, 0, 2, 0), 128, id="two_experts-128"),
+            pytest.param(1024, (None, 2, 256, 2), 128, id="column_loop-128"),
+        ],
+    )
+    def test_narrow_read_of_a_wide_pool(self, n, dims, columns):
+        """Reading at most 128 columns must not change a wide pool's order."""
+        _, pool_dim, tile, _ = dims
+        with _cores(CORES_SEMANTIC[0]):
+            x, w, pool = _pool_operands(4, 256, n)
+            x = x.expand(tile if pool_dim == 0 else 4, -1, -1)
+            fn = self._loop(*dims, columns=columns)
+            out = _run_fullgraph(fn, (x.to(torch.float16), pool))
+        step = n if pool_dim == 0 else tile
+        w = torch.cat([w[..., s : s + columns] for s in range(0, n, step)], -1)
+        x = x[:1]
+        _assert_within_bound(out, x @ w, x.abs() @ w.abs())
+
+    @expects_raise
+    @pytest.mark.parametrize("n", [1, 128])
+    def test_one_column_of_a_narrow_pool_is_rejected(self, n):
+        """One column does not show the matrix order: refused, not wrong."""
+        with _cores(CORES_SEMANTIC[0]):
+            x, _, pool = _pool_operands(4, 256, n)
+            fn = self._loop(None, 0, 1, 0, columns=1)
+            with pytest.raises(InductorError, match="reads one column per trip") as e:
+                _run_fullgraph(fn, (x[None].to(torch.float16), pool))
+        assert isinstance(e.value.inner_exception, Unsupported)
+
+    @expects_raise
+    @pytest.mark.parametrize(
+        "n,dims",
+        [
+            pytest.param(256, (None, 0, 2, 0), id="two_experts"),
+            pytest.param(1024, (None, 2, 256, 2), id="column_loop"),
+        ],
+    )
+    def test_one_strip_of_several_wide_matrices_is_rejected(self, n, dims):
+        """64 columns of several matrices per trip: refused, not wrong."""
+        with _cores(CORES_SEMANTIC[0]):
+            x, _, pool = _pool_operands(4, 256, n)
+            x = x.expand(2 if dims[1] == 0 else 4, -1, -1).to(torch.float16)
+            with pytest.raises(InductorError, match="several matrices of 64") as e:
+                _run_fullgraph(self._loop(*dims, columns=64), (x, pool))
+        assert isinstance(e.value.inner_exception, Unsupported)
+
+    @pytest.mark.parametrize("n,columns", [(128, 64), (256, 192)])
+    def test_partial_column_read(self, n, columns):
+        """One matrix per trip may read part of its columns."""
+        with _cores(CORES_SEMANTIC[0]):
+            x, w, pool = _pool_operands(4, 256, n)
+            x = x[None]
+            fn = self._loop(None, 0, 1, 0, columns=columns)
+            out = _run_fullgraph(fn, (x.to(torch.float16), pool))
+        w = w[..., :columns]
+        _assert_within_bound(out, x @ w, x.abs() @ w.abs())
+
+    @expects_raise
+    @pytest.mark.parametrize("n", [64, 128, 256])
+    def test_sliced_pool_is_rejected(self, n):
+        """A loop over pool[2:] is refused, not read from the wrong expert."""
+        with _cores(CORES_SEMANTIC[0]):
+            x, _, pool = _pool_operands(4, 256, n)
+            fn = self._loop(None, 0, 1, 0, start=2)
+            with pytest.raises(InductorError, match="offset into a QFP8WT") as e:
+                _run_fullgraph(fn, (x[None].to(torch.float16), pool))
+        assert isinstance(e.value.inner_exception, Unsupported)
+
+    @pytest.mark.parametrize("batch", [(4,), (4, 1)], ids=["rank3", "rank4"])
+    @pytest.mark.parametrize("n", [128, 256])
+    def test_two_matrices_per_trip(self, n, batch):
+        w = _fp8_exact((*batch, 256, n), ("pool_two_w", *batch, n))
+        x = _fp8_exact((2, *batch[1:], _POOL_M, 256), ("pool_two_x", *batch))
+        with _cores(CORES_SEMANTIC[0]):
+            fn = self._loop(None, 0, 2, 0)
+            out = _run_fullgraph(fn, (x.to(torch.float16), _device_pool(w)))
+        x = torch.cat([x, x])
+        _assert_within_bound(out, x @ w, x.abs() @ w.abs())
+
+    @expects_raise
+    def test_nested_batch_loops_are_rejected(self):
+        """A tile of a tile loses the QFP8WT layout: refused, not wrong."""
+        x, w = self._rank4_operands(1, 128)
+
+        def fn(x, pool):
+            def inner(_carry, tiles):
+                return None, torch.ops.spyre.scaled_bmm(*tiles, out_dtype=torch.float16)
+
+            def outer(_carry, tiles):
+                return None, for_each_tile(
+                    inner, tiles, dims=(None, 1), tile_size=1, out_dim=1
+                )[1]
+
+            return for_each_tile(
+                outer,
+                (torch.ops.spyre.qfp8ch(x), pool),
+                dims=(0, 0),
+                tile_size=1,
+                out_dim=0,
+            )[1]
+
+        with _cores(CORES_SEMANTIC[0]):
+            pool = _device_pool(w)
+            with pytest.raises(InductorError, match="no input has QFP8WT layout"):
+                _run_fullgraph(fn, (x.to(torch.float16), pool))
+
+    @staticmethod
+    def _rank4_operands(dim, n, k=256):
+        """x and w of a [4, 2, K, N] pool looped over batch dim ``dim``."""
+        x_shape = [4, 2, _POOL_M, k]
+        x_shape[dim] = 1
+        x = _fp8_exact(tuple(x_shape), ("pool4_x", dim))
+        return x, _fp8_exact((4, 2, k, n), ("pool4_w", n))
+
+    @pytest.mark.parametrize("n", [64, 128, 256])
+    @pytest.mark.parametrize("dim", [0, 1])
+    def test_batch_loop_of_a_rank4_pool(self, dim, n):
+        """One index of either batch dim of a [4, 2, K, N] pool per trip."""
+        x, w = self._rank4_operands(dim, n)
+        with _cores(CORES_SEMANTIC[0]):
+            fn = self._loop(None, dim, 1, dim)
+            out = _run_fullgraph(fn, (x.to(torch.float16), _device_pool(w)))
+        _assert_within_bound(out, x @ w, x.abs() @ w.abs())
+
+    @expects_raise
+    @pytest.mark.parametrize("case", ["rank4_dim0", "rank4_dim1", "two_experts"])
+    def test_matrices_with_an_odd_strip_count_are_rejected(self, case):
+        """Several matrices of 3 strips (192 columns) per trip: refused, not wrong."""
+        if case == "two_experts":
+            x = _fp8_exact((2, _POOL_M, 256), "pool_pair_x")
+            w = _fp8_exact((4, 256, 192), "pool_pair_w")
+            fn = self._loop(None, 0, 2, 0)
+        else:
+            dim = int(case[-1])
+            x, w = self._rank4_operands(dim, 192)
+            fn = self._loop(None, dim, 1, dim)
+        with _cores(CORES_SEMANTIC[0]):
+            pool = _device_pool(w)
+            with pytest.raises(InductorError, match="several matrices of 192") as e:
+                _run_fullgraph(fn, (x.to(torch.float16), pool))
+        assert isinstance(e.value.inner_exception, Unsupported)
+
+    @pytest.mark.parametrize("tile", [128, 256])
+    @pytest.mark.parametrize("batch", [(4,), (4, 2)], ids=["rank3", "rank4"])
+    def test_column_loop(self, batch, tile):
+        """``tile`` of the 1024 columns of every matrix per trip."""
+        k, n = 256, 1024
+        w = _fp8_exact((*batch, k, n), ("pool_n_w", *batch))
+        x = _fp8_exact((*batch, _POOL_M, k), ("pool_n_x", *batch))
+        with _cores(CORES_SEMANTIC[0]):
+            fn = self._loop(None, len(batch) + 1, tile, len(batch) + 1)
+            out = _run_fullgraph(fn, (x.to(torch.float16), _device_pool(w)))
+        _assert_within_bound(out, x @ w, x.abs() @ w.abs())
+
+    @pytest.mark.parametrize(
+        "batch,n",
+        [
+            pytest.param((4,), 128, id="4x256x128"),
+            pytest.param((4, 2), 64, id="4x2x256x64"),
+            pytest.param((4, 2), 128, id="4x2x256x128"),
+        ],
+    )
+    def test_k_loop(self, batch, n):
+        """128 rows of every matrix per trip, N <= 128."""
+        k = 256
+        w = _fp8_exact((*batch, k, n), ("pool_w", *batch, k, n))
+        x = _fp8_exact((*batch, _POOL_M, k), "pool_k_x")
+        with _cores(CORES_SEMANTIC[0]):
+            fn = self._loop(-1, -2, 128, 0)
+            out = _run_fullgraph(fn, (x.to(torch.float16), _device_pool(w)))
+        for t in range(k // 128):
+            rows = slice(128 * t, 128 * (t + 1))
+            x_t, w_t = x[..., rows], w[..., rows, :]
+            got = out[t * batch[0] : (t + 1) * batch[0]]
+            _assert_within_bound(got, x_t @ w_t, x_t.abs() @ w_t.abs())
+
+    @expects_raise
+    def test_k_loop_of_a_wide_pool_is_rejected(self):
+        experts, k, n = 4, 256, 256
+        with _cores(CORES_SEMANTIC[0]):
+            _, _, pool = _pool_operands(experts, k, n)
+            x = _fp8_exact((experts, _POOL_M, k), "pool_k_x")
+            with pytest.raises(InductorError, match="rows over a batched QFP8WT"):
+                _run_fullgraph(self._loop(-1, -2, 128, 0), (x.to(torch.float16), pool))
+
+    @expects_raise
+    @pytest.mark.parametrize(
+        "m,fragment",
+        [(_POOL_M, "no input has QFP8WT layout"), (1, "A bare index read")],
+    )
+    @pytest.mark.parametrize(
+        "experts,k,n",
+        [
+            pytest.param(128, 2816, 256, id="gemma4_gate"),
+            pytest.param(128, 256, 2816, id="gemma4_down"),
+            pytest.param(4, 256, 128, id="4x256x128"),
+        ],
+    )
+    def test_gather_is_rejected(self, experts, k, n, m, fragment):
+        """A gathered pool loses its QFP8WT layout: refused, not wrong."""
+
+        def fn(x, pool, index):
+            return _pool_map(Gather(0, index))(x, pool)
+
+        with _cores(CORES_SEMANTIC[0]):
+            x, _, pool = _pool_operands(experts, k, n, m)
+            with pytest.raises(InductorError, match=fragment) as raised:
+                _run_fullgraph(
+                    fn,
+                    (
+                        x.to(torch.float16),
+                        pool,
+                        torch.arange(experts, dtype=torch.int32),
+                    ),
+                )
+        assert isinstance(raised.value.inner_exception, Unsupported)
 
 
 # Zero padding must not change the result; padded rows and columns must be zero.

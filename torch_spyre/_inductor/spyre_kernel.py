@@ -116,6 +116,8 @@ from .pass_utils import (
 )
 from .views import (
     align_tensors,
+    qfp8wt_keep_group_coordinate,
+    qfp8wt_single_column_refusal,
     stick_dims_from_size,
     tile_advance_refusal,
     tiling_expr_to_device_expr,
@@ -1617,6 +1619,13 @@ class SpyreKernel(Kernel[CSEVariable]):
             self.indirect_sizes,
             repeat_info_out=self._alignment_repeat_info,
         )
+        if (
+            device_tile_advance_expr is not None
+            and stl.element_arrangement == ElementArrangement.QFP8WT
+        ):
+            device_coords = qfp8wt_keep_group_coordinate(
+                stl.device_size, stl.stride_map, device_coords
+            )
         if defer_ownership:
             work_division = None
         else:
@@ -2286,6 +2295,16 @@ class SpyreKernel(Kernel[CSEVariable]):
                 self.create_tensor_arg(True, y.name, y),
                 self.create_tensor_arg(False, real_dst_name, dst),
             ]
+            weight = args[1]
+            if (
+                weight.device_tile_advance_expr is not None
+                and weight.element_arrangement == ElementArrangement.QFP8WT
+            ):
+                refusal = qfp8wt_single_column_refusal(
+                    weight.device_size, weight.device_coordinates
+                )
+                if refusal is not None:
+                    raise Unsupported(refusal)
             self.op_specs.append(self.create_op_spec(value.op, True, args, op_info))
         elif value.op in DEPTHWISE_CONV_REDUCTION_OPS:
             if (
